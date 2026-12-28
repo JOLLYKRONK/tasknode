@@ -95,9 +95,7 @@ apply a certificate through `owned_apply_v3`. Unwrap uses
 An order starts one block before the height read, but not before the first
 block of the committee or of the signing key. When a validator answers that
 the order is too early, the wallet asks it again with the same signed bytes, at
-most three times. If the votes are still not enough, the wallet keeps the
-signed order until the user locks it or closes the page. Sending the same payment
-again before the order expires sends that order, not a new one.
+most three times.
 
 For self-unwrap, the core checks that the consumed inputs disappear and
 consensus balance reaches the expected target. A lagging read yields

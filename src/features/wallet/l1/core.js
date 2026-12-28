@@ -65,8 +65,6 @@ export class L1WalletCore {
   #balanceSyncEpoch = 0;
   #pendingUnwrap = null;
   #applying = new Map();
-  // Signed FastPay payments whose votes were not enough. Kept only while this wallet stays unlocked.
-  #unfinishedFastPay = new Map();
   #balanceSyncReleases = new Set();
   #appointing = null;
   #generation = 0;
@@ -99,7 +97,6 @@ export class L1WalletCore {
     this.#balanceSyncReleases.clear();
     this.#pendingBalanceSync = null;
     this.#pendingUnwrap = null;
-    this.#unfinishedFastPay = new Map();
     this.#balanceSyncEpoch += 1;
     this.#appointing = null;
     this.address = null;
@@ -372,7 +369,6 @@ export class L1WalletCore {
       ownerPublicKeyHex: this.#everydayPublicKeyHex,
       everydayBackup: this.#everydayBackup,
       keyEpoch: this.#keyEpoch,
-      unfinished: this.#unfinishedFastPay,
       assertCurrent: () => this.assertCurrent(generation),
     };
   }
