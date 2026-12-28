@@ -610,3 +610,55 @@ test("Hardening 7: reconcileDailyAirdropViaFastPayDriver propagates durable erro
   assert.equal(consensusRes.txHash, fallbackTx);
   assert.equal(submittedArgs.txHash, fallbackTx);
 });
+
+test("a payout order starts one block back, but never before the committee, the lane or the signing key", async () => {
+  const height = 2238;
+  const payoutAccount = optionDAddr("start-payout");
+  const payoutKp = generateMlDsa87Keypair(sha256Buf("start:payout"), { account: payoutAccount });
+  const recipKp = generateMlDsa87Keypair(sha256Buf("start:recip"), { account: optionDAddr("start-recip") });
+  const recipXWing = generateXWingKeypair(sha256Buf("start:xwing"));
+  const genesisHash = sha384Hex("genesis:start");
+  const registryId = sha384Hex("registry:start");
+  const live = makeTestCommittee(7, "start").asLiveCommitteeResponse({ genesisHash, registryId, height });
+  for (const [{ committeeFrom = 1524, activation = 1524, keyFrom = 1600 }, start] of [
+    [{}, height - 1],
+    [{ committeeFrom: height }, height],
+    [{ activation: height }, height],
+    [{ keyFrom: height }, height],
+    [{ keyFrom: height - 1 }, height - 1],
+    [{ keyFrom: null }, height],
+  ]) {
+    const policy = { ...live.policy, activation_height: activation };
+    let submitted = null;
+    const driver = createConfiguredFastPayDriver(
+      { TASKNODE_L1_ONLY: "true", TASKNODE_FASTPAY_GENESIS_HASH: genesisHash, TASKNODE_FASTPAY_REGISTRY_ID: registryId },
+      null,
+      {
+        store: new InMemoryFastPayPayoutStore([
+          { objectId: sha256Buf("start-coin").toString("hex"), valueAtoms: 100_000_000n, version: 1, nonce: 0 },
+        ]),
+        payoutSigner: { ...payoutKp, keyEpoch: 2 },
+        payoutAccount,
+        pinEnvelope: async ({ cid }) => ({ ok: true, cid }),
+        submitFastPayOrder: async ({ signedOrder }) => { submitted = signedOrder.order; throw new Error("stop_after_signing"); },
+        rpc: async (method, params) => {
+          if (method === "fastpay_recovery_committee") {
+            return { ...live, policy, committee: { ...live.committee, valid_from_height: committeeFrom } };
+          }
+          if (method === "owned_recovery_capabilities") return { committee_epoch: 1, current_height: height, policy };
+          assert.equal(method, "account");
+          if (keyFrom === null) throw new Error("account_read_failed");
+          return { address: params.address, root_authority: { epoch: 2, epochs: [{ epoch: 2, active_from_height: keyFrom }] } };
+        },
+      }
+    );
+    await driver.executePayout({
+      payoutId: "start-payout", taskId: "start-task", recipientAccount: optionDAddr("start-recip"),
+      recipientPubkeyHex: recipKp.publicKeyHex, recipientXWingPublicKey: recipXWing.publicKey, amountAtoms: 20_000_000n,
+    }).catch(() => null);
+    assert.equal(submitted?.recovery.valid_from_height, start);
+    assert.equal(submitted.recovery.expires_at_height, start + live.policy.max_validity_blocks);
+    assert.equal(submitted.recovery.recovery_closes_at_height,
+      start + live.policy.max_validity_blocks + live.policy.max_recovery_blocks);
+  }
+});

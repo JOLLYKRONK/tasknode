@@ -737,3 +737,45 @@ test('self unwrap withholds mixed totals until both the credit and spent input a
     core.dispose();
   }
 });
+
+test('sending again after too few votes reuses the signed order until the wallet is locked', async () => {
+  const core = await createUnlockedCore('acct-unfinished-send');
+  const orders = new Set();
+  core.call = async (method, params) => {
+    const ok = result => ({ ok: true, result });
+    switch (method) {
+      case 'account': return ok({ balance: 1_000_000, sequence: 1, root_authority: { epoch: 1 } });
+      case 'owned_objects': return ok({ objects: [{ id: 'ac'.repeat(32), version: 1, asset: 'PFT', value: 9_000_000 }], truncated: false });
+      case 'owned_recovery_capabilities': return ok({
+        domain: {
+          schema: 'postfiat-owned-certificate-domain-v3', chain_id: CHAIN_ID,
+          genesis_hash: GENESIS_HASH, protocol_version: PROTOCOL_VERSION, registry_id: 'cc'.repeat(48),
+        },
+        committee_epoch: 1, valid_from_height: 100, expires_at_height: 200, recovery_closes_at_height: 300,
+      });
+      case 'fastpay_recovery_committee': return ok({ committee_epoch: 1,
+        validators: [{ validator_id: 'v1', public_key_hex: 'bb'.repeat(32) }] });
+      case 'fastpay_fee_quote': return ok({ minimum_fee: 28 });
+      case 'owned_sign_v3':
+        orders.add(params.order_json);
+        return { ok: false, error: { code: 'owned_sign_v3_failed', message: 'validator offline' } };
+      default: throw new Error('Unexpected method ' + method);
+    }
+  };
+  const send = async () => {
+    await new Promise(resolve => setTimeout(resolve, 2));
+    await assert.rejects(core.sendFastPay({ recipientPubkeyHex: 'dd'.repeat(2592), amountAtoms: 1_000_000n }), /0\/1 validator votes/);
+  };
+  try {
+    await send();
+    await send();
+    assert.equal(orders.size, 1);
+    core.lock();
+    vaults.clear();
+    await core.create('synthetic-passphrase-12345');
+    await send();
+    assert.equal(orders.size, 2);
+  } finally {
+    core.dispose();
+  }
+});

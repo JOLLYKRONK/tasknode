@@ -2,11 +2,12 @@
 import { CHAIN_ID, GENESIS_HASH, PROTOCOL_VERSION, isValidAddress } from './utils.js';
 import { rpcResult } from './rpc-client.js';
 import { explicitReceipt, requireAccepted } from './tx-builder.js';
+import { everydayKeyActiveFrom } from '../../../../../shared/l1-everyday-key.js';
 
 import {
   FASTPAY_DEFAULT_QUORUM, FASTPAY_MAX_COMMITTEE_SIZE, FASTPAY_MAX_INPUTS,
   FASTPAY_MAX_PAYLOAD_BYTES, MAX_CERT_JSON_BYTES, VOTE_OVERHEAD,
-  fastpayMinimumFeeAtoms, fastpayQuorumThreshold, toBigIntAtoms,
+  fastPayStartHeight, fastpayMinimumFeeAtoms, fastpayQuorumThreshold, toBigIntAtoms,
 } from '../../../../../shared/fastpay-protocol.js';
 export {
   FASTPAY_DEFAULT_QUORUM, FASTPAY_MAX_COMMITTEE_SIZE, FASTPAY_MAX_INPUTS,
@@ -19,7 +20,11 @@ export const FASTPAY_ASSET = 'PFT';
 export const OWNED_DEPOSIT_DEFAULT_FEE_ATOMS = 1_000n;
 export const FASTPAY_PF_PTR_V5_MEMO_TYPE = '70662e707472';
 export const FASTPAY_PF_PTR_V5_MEMO_FORMAT = '7635';
+export const FASTPAY_TOO_EARLY_RESENDS = 3;
+export const FASTPAY_TOO_EARLY_WAIT_MS = 1_500;
 
+// The validator's own name for this refusal, at the end of its error message.
+const TOO_EARLY_REFUSAL = /\bNotYetValid\b/;
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 const encoder = new TextEncoder();
 
@@ -260,7 +265,7 @@ function assertOptionalDomainMatch(candidate, { chainId, genesisHash, protocolVe
   }
 }
 
-export function validateCommitteeAndCapabilities({ committee, capabilities, chainId = CHAIN_ID, genesisHash = GENESIS_HASH, protocolVersion = PROTOCOL_VERSION } = {}) {
+export function validateCommitteeAndCapabilities({ committee, capabilities, chainId = CHAIN_ID, genesisHash = GENESIS_HASH, protocolVersion = PROTOCOL_VERSION, keyActiveFrom = null } = {}) {
   const domain = capabilities?.domain;
   if (!domain || domain.chain_id !== chainId || domain.genesis_hash !== genesisHash || Number(domain.protocol_version) !== Number(protocolVersion)) {
     throw new Error(`FastPay recovery domain does not match ${chainId}`);
@@ -344,7 +349,6 @@ export function validateCommitteeAndCapabilities({ committee, capabilities, chai
   if (Number.isNaN(currentHeight) || Number.isNaN(explicitValidFrom)) {
     throw new Error('FastPay recovery capability window is invalid');
   }
-  const validFromHeight = explicitValidFrom ?? currentHeight ?? 0;
   const maxValidityBlocks = policy?.max_validity_blocks ?? null;
   const maxRecoveryBlocks = policy?.max_recovery_blocks ?? null;
   const activationHeight = policy?.activation_height ?? null;
@@ -363,6 +367,10 @@ export function validateCommitteeAndCapabilities({ committee, capabilities, chai
   if (Number.isNaN(explicitExpires) || Number.isNaN(explicitCloses)) {
     throw new Error('FastPay recovery capability window is invalid');
   }
+
+  const validFromHeight = explicitValidFrom ?? (currentHeight !== null && explicitExpires === null
+    ? fastPayStartHeight(currentHeight, [activationHeight, committeeValidFrom, keyActiveFrom])
+    : currentHeight ?? 0);
 
   let expiresAtHeight = 0;
   if (explicitExpires !== null) {
@@ -534,13 +542,28 @@ function planFastPayTransfer({
   return { order, inputs: selection.inputs, amountAtoms: amount, feeAtoms: finalFee, changeAtoms };
 }
 
-export function buildFastPayTransfer({ everydayBackup, wasm, maxFeeAtoms = null, ...options }) {
+// Two orders are the same payment when only the nonce and the block window differ.
+function fastPayPaymentKey(order) {
+  const { committee_epoch, owner_key_epoch } = order.recovery;
+  return JSON.stringify({ ...order, nonce: 0, recovery: { committee_epoch, owner_key_epoch } });
+}
+
+// A validator that voted holds the coins for that one signed order, so the same payment is sent again as it was.
+function unfinishedPayment(unfinished, paymentKey, order) {
+  const kept = unfinished?.get(paymentKey);
+  return kept?.order.recovery.expires_at_height > order.recovery.valid_from_height ? kept : null;
+}
+
+export function buildFastPayTransfer({ everydayBackup, wasm, maxFeeAtoms = null, unfinished = null, ...options }) {
   if (!wasm?.root_wallet_sign_everyday_tx) throw new Error('Wallet WASM Option D signer is unavailable');
   const plan = planFastPayTransfer(options);
   if (maxFeeAtoms != null && plan.feeAtoms > toBigIntAtoms(maxFeeAtoms, 'reviewed fee')) {
     throw new Error('FastPay fee increased. Review the transfer again.');
   }
   const { order } = plan;
+  const paymentKey = fastPayPaymentKey(order);
+  const kept = unfinishedPayment(unfinished, paymentKey, order);
+  if (kept) return kept;
   if (typeof wasm.wallet_fastpay_transfer_lock_id === 'function') {
     order.recovery.lock_id = wasm.wallet_fastpay_transfer_lock_id(JSON.stringify(order));
   }
@@ -549,6 +572,7 @@ export function buildFastPayTransfer({ everydayBackup, wasm, maxFeeAtoms = null,
   return {
     ...plan,
     family: 'fastpay-transfer',
+    paymentKey,
     order: signedOrder?.order || order,
     signedOrder,
     signedOrderJson,
@@ -568,6 +592,7 @@ export function buildFastPayMerge({
   everydayBackup,
   keyEpoch = 1,
   wasm,
+  unfinished = null,
 }) {
   if (!ownerPublicKeyHex || !/^[0-9a-f]+$/i.test(ownerPublicKeyHex)) throw new Error('Owner public key hex is required');
   if (!wasm?.root_wallet_sign_everyday_tx) throw new Error('Wallet WASM Option D signer is unavailable');
@@ -594,6 +619,9 @@ export function buildFastPayMerge({
 
   const mergedAtoms = selection.totalAtoms - minFee;
   const order = buildOrder(minFee, mergedAtoms);
+  const paymentKey = fastPayPaymentKey(order);
+  const kept = unfinishedPayment(unfinished, paymentKey, order);
+  if (kept) return kept;
   if (typeof wasm.wallet_fastpay_transfer_lock_id === 'function') {
     order.recovery.lock_id = wasm.wallet_fastpay_transfer_lock_id(JSON.stringify(order));
   }
@@ -601,6 +629,7 @@ export function buildFastPayMerge({
   const { json: signedOrderJson, bytes } = assertFastPayPayloadBound(signedOrder, 'FastPay merge order');
   return {
     family: 'fastpay-transfer',
+    paymentKey,
     order: signedOrder?.order || order,
     signedOrder,
     signedOrderJson,
@@ -626,6 +655,7 @@ export function buildUnwrapFromFastPay({
   everydayBackup,
   keyEpoch = 1,
   wasm,
+  unfinished = null,
 }) {
   if (!ownerPublicKeyHex || !/^[0-9a-f]+$/i.test(ownerPublicKeyHex)) throw new Error('Owner public key hex is required');
   if (!isValidAddress(toAddress)) throw new Error('Valid Post Fiat destination address is required to unwrap');
@@ -658,6 +688,9 @@ export function buildUnwrapFromFastPay({
   } while (selection.totalAtoms < amount + minFee);
 
   const order = buildOrder(selection.inputs, minFee);
+  const paymentKey = fastPayPaymentKey(order);
+  const kept = unfinishedPayment(unfinished, paymentKey, order);
+  if (kept) return kept;
   const changeAtoms = selection.totalAtoms - amount - minFee;
   if (typeof wasm.wallet_fastpay_unwrap_lock_id === 'function') {
     order.recovery.lock_id = wasm.wallet_fastpay_unwrap_lock_id(JSON.stringify(order));
@@ -666,6 +699,7 @@ export function buildUnwrapFromFastPay({
   const { json: signedOrderJson, bytes } = assertFastPayPayloadBound(signedOrder, 'FastPay unwrap order');
   return {
     family: 'fastpay-unwrap',
+    paymentKey,
     order: signedOrder?.order || order,
     signedOrder,
     signedOrderJson,
@@ -695,7 +729,7 @@ function serializeFastPayCertificate(built, votes, operation) {
   return { certificate, certJson };
 }
 
-async function collectValidatorVotes({ call, method, signedOrderJson, validators, quorum, lockId, verifyVote }) {
+async function collectValidatorVotes({ call, method, built, validators, quorum, lockId, verifyVote, unfinished }) {
   const votes = [];
   const failures = [];
   const seen = new Set();
@@ -704,9 +738,19 @@ async function collectValidatorVotes({ call, method, signedOrderJson, validators
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    const requestVote = async validatorId => {
+      for (let resends = 0; ; resends += 1) {
+        const resp = await call(method, { order_json: built.signedOrderJson, validator_id: validatorId });
+        const tooEarly = !resp?.ok && TOO_EARLY_REFUSAL.test(resp?.error?.message);
+        if (!tooEarly || resends >= FASTPAY_TOO_EARLY_RESENDS) return resp;
+        await new Promise(wake => setTimeout(wake, FASTPAY_TOO_EARLY_WAIT_MS));
+        if (settled) return resp;
+      }
+    };
     const finishFailure = () => {
       if (settled) return;
       settled = true;
+      unfinished?.set(built.paymentKey, built);
       const detail = failures.slice(0, 3).map(f => `${f.validator_id}: ${f.message}`).join('; ');
       reject(new FastPayQuorumError(
         `FastPay collected ${votes.length}/${quorum} validator votes${detail ? ` (${detail})` : ''}`,
@@ -717,6 +761,7 @@ async function collectValidatorVotes({ call, method, signedOrderJson, validators
       if (settled) return;
       if (votes.length >= quorum) {
         settled = true;
+        unfinished?.delete(built.paymentKey);
         resolve({ votes: votes.slice(0, quorum), failures });
         return;
       }
@@ -732,7 +777,7 @@ async function collectValidatorVotes({ call, method, signedOrderJson, validators
 
     for (const validator of validators) {
       Promise.resolve()
-        .then(() => call(method, { order_json: signedOrderJson, validator_id: validator.validatorId }))
+        .then(() => requestVote(validator.validatorId))
         .then(resp => {
           remaining -= 1;
           if (settled) return;
@@ -762,8 +807,8 @@ async function collectValidatorVotes({ call, method, signedOrderJson, validators
   });
 }
 
-async function fetchFastPayContext(call, { operation, ownerPublicKeyHex, inputsCount, outputsCount, memoBytes = 0 }) {
-  const [capResp, committeeResp, quoteResp] = await Promise.all([
+async function fetchFastPayContext(call, { operation, address, ownerPublicKeyHex, keyEpoch, inputsCount, outputsCount, memoBytes = 0 }) {
+  const [capResp, committeeResp, quoteResp, accountResp] = await Promise.all([
     call('owned_recovery_capabilities', {}),
     call('fastpay_recovery_committee', {}),
     call('fastpay_fee_quote', {
@@ -773,10 +818,14 @@ async function fetchFastPayContext(call, { operation, ownerPublicKeyHex, inputsC
       outputs_count: outputsCount,
       memo_bytes: memoBytes,
     }).catch(() => null),
+    address ? call('account', { address }).catch(() => null) : null,
   ]);
   const capabilities = rpcResult(capResp);
   const committee = rpcResult(committeeResp);
-  const validated = validateCommitteeAndCapabilities({ committee, capabilities });
+  const account = accountResp?.ok ? accountResp.result?.account || accountResp.result : null;
+  const validated = validateCommitteeAndCapabilities({
+    committee, capabilities, keyActiveFrom: everydayKeyActiveFrom(account, keyEpoch),
+  });
   const quoteFeeAtoms = quoteResp?.ok ? quoteFloorOrZero(quoteResp.result) : 0n;
   return { ...validated, quoteFeeAtoms, durable: capabilities.durable_enqueue === true };
 }
@@ -899,6 +948,7 @@ export async function waitForAccountSync({
 
 async function prepareFastPayTransfer({
   call,
+  address,
   ownerPublicKeyHex,
   recipientAddress = '',
   recipientPubkeyHex = '',
@@ -924,7 +974,9 @@ async function prepareFastPayTransfer({
   const memoBytes = memos.reduce((sum, item) => sum + item.memo_data.length / 2, 0);
   const context = await fetchFastPayContext(call, {
     operation: 'transfer',
+    address,
     ownerPublicKeyHex,
+    keyEpoch,
     inputsCount: Math.min(FASTPAY_MAX_INPUTS, Math.max(1, ownedObjects?.length || 1)),
     outputsCount: 2,
     memoBytes,
@@ -954,12 +1006,12 @@ export async function retryFastPayApply({ call, wasm, ownerPublicKeyHex, txId, s
 }
 
 export async function executeFastPayTransfer(args) {
-  const { call, everydayBackup, wasm, maxFeeAtoms } = args;
+  const { call, everydayBackup, wasm, maxFeeAtoms, unfinished } = args;
   const { options, context } = await prepareFastPayTransfer(args);
   const finality = args.certificateFinalityMode === true ? await import('./fastpay-finality.js') : null;
   // The fee quote above forgives a failed read, so a session that ended during it is caught here, before signing.
   args.assertCurrent?.();
-  const built = buildFastPayTransfer({ ...options, everydayBackup, wasm, maxFeeAtoms });
+  const built = buildFastPayTransfer({ ...options, everydayBackup, wasm, maxFeeAtoms, unfinished });
   const lockId = built.order?.recovery?.lock_id || '';
   const verifyVote = finality?.voteVerifier(built.order, context);
   if (finality && context.durable) {
@@ -971,7 +1023,7 @@ export async function executeFastPayTransfer(args) {
   const { votes } = await collectValidatorVotes({
     call,
     method: 'owned_sign_v3', verifyVote,
-    signedOrderJson: built.signedOrderJson,
+    built, unfinished,
     validators: context.validators,
     quorum: context.quorum,
     lockId,
@@ -998,16 +1050,20 @@ export async function executeFastPayTransfer(args) {
 
 export async function executeFastPayMerge({
   call,
+  address,
   ownerPublicKeyHex,
   ownedObjects,
   everydayBackup,
   keyEpoch = 1,
   wasm,
+  unfinished = null,
 }) {
   const mergeCount = Math.min(FASTPAY_MAX_INPUTS, normalizeOwnedObjects(ownedObjects).length);
   const context = await fetchFastPayContext(call, {
     operation: 'transfer',
+    address,
     ownerPublicKeyHex,
+    keyEpoch,
     inputsCount: Math.max(2, mergeCount),
     outputsCount: 1,
   });
@@ -1021,12 +1077,13 @@ export async function executeFastPayMerge({
     everydayBackup,
     keyEpoch,
     wasm,
+    unfinished,
   });
   const lockId = built.order?.recovery?.lock_id || '';
   const { votes } = await collectValidatorVotes({
     call,
     method: 'owned_sign_v3',
-    signedOrderJson: built.signedOrderJson,
+    built, unfinished,
     validators: context.validators,
     quorum: context.quorum,
     lockId,
@@ -1052,6 +1109,7 @@ export async function executeFastPayMerge({
 
 export async function executeUnwrapFromFastPay({
   call,
+  address,
   ownerPublicKeyHex,
   toAddress,
   amountAtoms,
@@ -1060,12 +1118,15 @@ export async function executeUnwrapFromFastPay({
   everydayBackup,
   keyEpoch = 1,
   wasm,
+  unfinished = null,
 }) {
   const memos = normalizeMemos(memo);
   const memoBytes = memos.reduce((sum, item) => sum + item.memo_data.length / 2, 0);
   const context = await fetchFastPayContext(call, {
     operation: 'unwrap',
+    address,
     ownerPublicKeyHex,
+    keyEpoch,
     inputsCount: Math.min(FASTPAY_MAX_INPUTS, Math.max(1, ownedObjects?.length || 1)),
     outputsCount: 1,
     memoBytes,
@@ -1083,12 +1144,13 @@ export async function executeUnwrapFromFastPay({
     everydayBackup,
     keyEpoch,
     wasm,
+    unfinished,
   });
   const lockId = built.order?.recovery?.lock_id || '';
   const { votes } = await collectValidatorVotes({
     call,
     method: 'owned_unwrap_sign_v3',
-    signedOrderJson: built.signedOrderJson,
+    built, unfinished,
     validators: context.validators,
     quorum: context.quorum,
     lockId,

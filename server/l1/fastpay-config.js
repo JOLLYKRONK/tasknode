@@ -1,5 +1,6 @@
 import { configuredL1ChainId } from "../../shared/l1-domain.js";
-import { MAX_CERT_JSON_BYTES } from "../../shared/fastpay-protocol.js";
+import { MAX_CERT_JSON_BYTES, fastPayStartHeight } from "../../shared/fastpay-protocol.js";
+import { everydayKeyActiveFrom } from "../../shared/l1-everyday-key.js";
 import { readFileSync } from "node:fs";
 import { ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import { databaseEnabled } from "../db/pool.js";
@@ -572,11 +573,14 @@ export function createConfiguredFastPayDriver(env = process.env, db = null, over
   const isOptionDSigner = (overrides.signatureAlgorithm ?? payoutSigner.algorithm) !== SIGNATURE_ALGORITHM.ML_DSA_65
     && payoutSigner.publicKey?.length !== ML_DSA_65_PUBLIC_KEY_BYTES;
   const fastpayDomain = overrides.fastpayDomain || fastpayDomainFromEnv(env, chainId, { isOptionD: isOptionDSigner });
+  const payoutAccount = overrides.payoutAccount || payoutSigner.account || safeText(env?.TASKNODE_FASTPAY_PAYOUT_ACCOUNT, 120);
+  const payoutKeyEpoch = overrides.keyEpoch ?? payoutSigner.keyEpoch;
   const fastpayRecoveryWindow = overrides.fastpayRecoveryWindow || (rpc
     ? async () => {
-        const [committee, capabilities] = await Promise.all([
+        const [committee, capabilities, accountAnswer] = await Promise.all([
           fetchFastPayCommitteeFromRpc(rpc, {}),
           rpc("owned_recovery_capabilities", {}).catch(() => null),
+          rpc("account", { address: payoutAccount }).catch(() => null),
         ]);
         const meta = resolveValidatedCommitteeMetadata(committee, capabilities, fastpayDomain);
         const capHeight = parseSafeNonNegativeInt(capabilities?.current_height ?? committee?.height);
@@ -640,13 +644,15 @@ export function createConfiguredFastPayDriver(env = process.env, db = null, over
           throw new Error("fastpay_recovery_height_overflow");
         }
 
+        const keyActiveFrom = everydayKeyActiveFrom(accountAnswer?.account || accountAnswer, payoutKeyEpoch);
+        const startHeight = fastPayStartHeight(height, [activationHeight, committeeValidFrom, keyActiveFrom]);
         return {
           committee_epoch: committeeEpoch,
           committee_size: meta.committeeSize,
           quorum: meta.quorum,
-          valid_from_height: height,
-          expires_at_height: height + validitySpan,
-          recovery_closes_at_height: height + validitySpan + recoverySpan,
+          valid_from_height: startHeight,
+          expires_at_height: startHeight + validitySpan,
+          recovery_closes_at_height: startHeight + validitySpan + recoverySpan,
         };
       }
     : null);
@@ -808,8 +814,8 @@ export function createConfiguredFastPayDriver(env = process.env, db = null, over
     chainId,
     store,
     payoutSigner,
-    payoutAccount: overrides.payoutAccount || payoutSigner.account || safeText(env?.TASKNODE_FASTPAY_PAYOUT_ACCOUNT, 120),
-    keyEpoch: overrides.keyEpoch ?? payoutSigner.keyEpoch,
+    payoutAccount,
+    keyEpoch: payoutKeyEpoch,
     signatureAlgorithm: overrides.signatureAlgorithm ?? payoutSigner.algorithm,
     serviceXWingPublicKey,
     fastpayDomain,

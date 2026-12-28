@@ -18,3 +18,10 @@ export function appointedEverydayKey(account) {
   if (!key || key !== hex(account.public_key_hex) || (named && named !== key)) return "";
   return key;
 }
+
+// The first block in which the chain accepts this key epoch, or null when the account answer does not say.
+export function everydayKeyActiveFrom(account, keyEpoch) {
+  const epochs = account?.root_authority?.epochs;
+  const row = Array.isArray(epochs) ? epochs.find(item => Number(item?.epoch) === Number(keyEpoch)) : null;
+  return Number.isSafeInteger(row?.active_from_height) ? row.active_from_height : null;
+}

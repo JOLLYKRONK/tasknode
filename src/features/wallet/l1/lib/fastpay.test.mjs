@@ -11,6 +11,7 @@ import {
   MAX_CERT_JSON_BYTES,
   FASTPAY_PF_PTR_V5_MEMO_FORMAT,
   FASTPAY_PF_PTR_V5_MEMO_TYPE,
+  FASTPAY_TOO_EARLY_RESENDS,
   FastPayQuorumError,
   aggregateFastPayBalances,
   assertFastPayPayloadBound,
@@ -825,4 +826,124 @@ test('17/25 unwrap signs only the order and transports the full certificate', as
   assert.equal(result.votes.length, 17);
   assert.ok(appliedBytes > FASTPAY_MAX_PAYLOAD_BYTES && appliedBytes <= MAX_CERT_JSON_BYTES);
   assert.ok(result.feeAtoms >= fastpayMinimumFeeAtoms({ fullCertBytes: appliedBytes, quorumVotes: 17, operation: 'unwrap' }));
+});
+
+const CHAIN_HEIGHT = 2238;
+const VALIDITY_BLOCKS = 10;
+const RECOVERY_BLOCKS = 10;
+const TOO_EARLY = 'FastPay v3 transfer admission failed: NotYetValid';
+
+// Six validators, five votes needed. `refusal(validatorId, attempt)` returns a refusal text or nothing for a vote.
+function makeChain({ height = CHAIN_HEIGHT, committeeFrom = 1524, activation = 1524, keyFrom = 1600, refusal = () => null } = {}) {
+  const policy = { activation_height: activation, max_validity_blocks: VALIDITY_BLOCKS, max_recovery_blocks: RECOVERY_BLOCKS };
+  const attempts = new Map();
+  const chain = { height, refusal, signed: [], applied: [] };
+  chain.call = async (method, params) => {
+    if (method === 'account') {
+      const root_authority = { epoch: 2, epochs: [{ epoch: 1, active_from_height: 1 }, { epoch: 2, active_from_height: keyFrom }] };
+      return keyFrom === null ? { ok: false } : { ok: true, result: { address: params.address, root_authority } };
+    }
+    if (method === 'owned_recovery_capabilities') {
+      return { ok: true, result: { committee_epoch: 1, current_height: chain.height, domain: makeDomainAndRecovery().domain, policy } };
+    }
+    if (method === 'fastpay_recovery_committee') {
+      return { ok: true, result: { ...makeCommittee(6), valid_from_height: committeeFrom, new_orders_through_height: 501_524 } };
+    }
+    if (method === 'fastpay_fee_quote') return { ok: true, result: { minimum_fee: 0 } };
+    if (method.endsWith('_sign_v3')) {
+      const attempt = (attempts.get(params.validator_id) || 0) + 1;
+      attempts.set(params.validator_id, attempt);
+      chain.signed.push({ validatorId: params.validator_id, orderJson: params.order_json });
+      const message = chain.refusal(params.validator_id, attempt);
+      return message
+        ? { ok: false, error: { code: `${method}_failed`, message } }
+        : { ok: true, result: { validator_id: params.validator_id, signature_hex: deriveHex(`vote-${params.validator_id}`, 32) } };
+    }
+    assert.match(method, /_apply_v3$/);
+    chain.applied.push(JSON.parse(params.cert_json));
+    return { ok: true, result: { applied: true } };
+  };
+  chain.args = {
+    call: chain.call, address: alice.address, keyEpoch: 2, wasm: wasmModule,
+    ownerPublicKeyHex: alice.everyday_public_key_hex, everydayBackup: alice.everyday_backup_json,
+    recipientPubkeyHex: bob.everyday_public_key_hex, toAddress: alice.address, amountAtoms: 1_000_000n,
+    ownedObjects: [makeOwnedObject('chain-a', 3_000_000n), makeOwnedObject('chain-b', 2_000_000n)],
+    unfinished: new Map(),
+  };
+  chain.orders = () => [...new Set(chain.signed.map(row => row.orderJson))];
+  return chain;
+}
+
+const skipWaits = t => t.mock.method(globalThis, 'setTimeout', wake => setImmediate(wake));
+
+for (const [name, execute] of [
+  ['transfer', executeFastPayTransfer], ['merge', executeFastPayMerge], ['unwrap', executeUnwrapFromFastPay],
+]) {
+  test(`a FastPay ${name} starts one block back, but never before the committee, the lane or the signing key`, async () => {
+    for (const [bounds, start] of [
+      [{}, CHAIN_HEIGHT - 1],
+      [{ committeeFrom: CHAIN_HEIGHT }, CHAIN_HEIGHT],
+      [{ activation: CHAIN_HEIGHT }, CHAIN_HEIGHT],
+      [{ keyFrom: CHAIN_HEIGHT }, CHAIN_HEIGHT],
+      [{ keyFrom: CHAIN_HEIGHT - 1 }, CHAIN_HEIGHT - 1],
+      [{ keyFrom: null }, CHAIN_HEIGHT],
+    ]) {
+      const chain = makeChain(bounds);
+      const { certificate: { order: { recovery } } } = await execute(chain.args);
+      assert.equal(recovery.valid_from_height, start, JSON.stringify(bounds));
+      assert.equal(recovery.expires_at_height, start + VALIDITY_BLOCKS);
+      assert.equal(recovery.recovery_closes_at_height, start + VALIDITY_BLOCKS + RECOVERY_BLOCKS);
+    }
+  });
+
+  test(`a FastPay ${name} without enough votes is sent again as the same signed bytes`, async () => {
+    const chain = makeChain({ refusal: id => (id < 'validator-3' ? null : 'validator offline') });
+    await assert.rejects(execute(chain.args), FastPayQuorumError);
+    chain.refusal = () => null;
+    chain.height += 2;
+    await new Promise(resolve => setTimeout(resolve, 2));
+    await execute(chain.args);
+    assert.equal(chain.orders().length, 1);
+    assert.equal(chain.applied.length, 1);
+    assert.equal(chain.args.unfinished.size, 0);
+  });
+}
+
+test('only a validator that answers too early is asked again, with the same signed bytes', async t => {
+  skipWaits(t);
+  const behind = new Set(['validator-1', 'validator-4']);
+  const chain = makeChain({ refusal: (id, attempt) => (behind.has(id) && attempt < 3 ? TOO_EARLY : null) });
+  const result = await executeFastPayTransfer(chain.args);
+  assert.equal(result.votes.length, 5);
+  assert.equal(chain.orders().length, 1);
+  for (const id of ['validator-0', 'validator-2', 'validator-3', 'validator-5']) {
+    assert.equal(chain.signed.filter(row => row.validatorId === id).length, 1);
+  }
+});
+
+test('too early answers are asked again a limited number of times, other refusals never', async t => {
+  skipWaits(t);
+  for (const [message, asked] of [[TOO_EARLY, 1 + FASTPAY_TOO_EARLY_RESENDS], ['FastPay v3 transfer admission failed: Expired', 1]]) {
+    const chain = makeChain({ refusal: () => message });
+    await assert.rejects(executeFastPayTransfer(chain.args), new RegExp(message));
+    assert.equal(Math.max(...makeCommittee(6).validators.map(v => chain.signed.filter(row => row.validatorId === v.validator_id).length)), asked);
+    assert.equal(chain.applied.length, 0);
+  }
+});
+
+test('an unfinished payment is not reused for another payment, a spent coin or after it expired', async () => {
+  for (const change of [
+    chain => { chain.args.amountAtoms += 1n; },
+    chain => { chain.args.recipientPubkeyHex = alice.everyday_public_key_hex; },
+    chain => { chain.args.memo = 'ab'; },
+    chain => { chain.args.ownedObjects = [makeOwnedObject('chain-c', 2_000_000n)]; },
+    chain => { chain.height += VALIDITY_BLOCKS; },
+  ]) {
+    const chain = makeChain({ refusal: () => 'validator offline' });
+    await assert.rejects(executeFastPayTransfer(chain.args), FastPayQuorumError);
+    chain.refusal = () => null;
+    change(chain);
+    await executeFastPayTransfer(chain.args);
+    assert.equal(chain.orders().length, 2, String(change));
+  }
 });

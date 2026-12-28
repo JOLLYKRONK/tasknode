@@ -43,6 +43,13 @@ export function fastpayQuorumThreshold(committeeSize) {
   return Math.floor((committeeSize * 2) / 3) + 1;
 }
 
+// Validators commit a block at slightly different moments. Starting one block back keeps those a block behind
+// from refusing the order as too early. With an unknown bound only the height read is known to be allowed.
+export function fastPayStartHeight(currentHeight, firstAllowedHeights) {
+  if (!firstAllowedHeights.every(Number.isSafeInteger)) return currentHeight;
+  return Math.max(1, currentHeight - 1, ...firstAllowedHeights);
+}
+
 // fee-schedule-v1 §§3.2, 3.4, 4.2 (calibrated against 17/25 empirical measurements).
 const FASTPAY_VOTE_FEE = 16n;
 const FASTPAY_PRUNABLE_STATE_FEE = 20n;

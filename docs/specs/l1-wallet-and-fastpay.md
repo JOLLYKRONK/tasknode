@@ -92,6 +92,13 @@ The transfer and merge paths collect validator votes with `owned_sign_v3` and
 apply a certificate through `owned_apply_v3`. Unwrap uses
 `owned_unwrap_sign_v3` and `owned_unwrap_apply_v3`.
 
+An order starts one block before the height read, but not before the first
+block of the committee or of the signing key. When a validator answers that
+the order is too early, the wallet asks it again with the same signed bytes, at
+most three times. If the votes are still not enough, the wallet keeps the
+signed order until the user locks it or closes the page. Sending the same payment
+again before the order expires sends that order, not a new one.
+
 For self-unwrap, the core checks that the consumed inputs disappear and
 consensus balance reaches the expected target. A lagging read yields
 `unwrap_sync_pending`. Do not count the same value in both balances.
