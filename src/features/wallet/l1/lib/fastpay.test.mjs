@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { savedOrders } from './fastpay-orders.js';
+import { installStorage, memoryStorage } from './test-storage.mjs';
 import {
   FASTPAY_DEFAULT_QUORUM,
   OWNED_DEPOSIT_DEFAULT_FEE_ATOMS,
@@ -11,7 +13,6 @@ import {
   MAX_CERT_JSON_BYTES,
   FASTPAY_PF_PTR_V5_MEMO_FORMAT,
   FASTPAY_PF_PTR_V5_MEMO_TYPE,
-  FASTPAY_TOO_EARLY_RESENDS,
   FastPayQuorumError,
   aggregateFastPayBalances,
   assertFastPayPayloadBound,
@@ -35,6 +36,7 @@ import {
 import { CHAIN_ID, GENESIS_HASH, PROTOCOL_VERSION } from './utils.js';
 import * as wasmModule from '../wasm/postfiat_wallet_wasm.js';
 
+installStorage();
 const wasmBytes = await readFile(new URL('../wasm/postfiat_wallet_wasm_bg.wasm', import.meta.url));
 wasmModule.initSync({ module: wasmBytes });
 
@@ -216,10 +218,12 @@ for (const [size, quorum] of [[6, 5], [7, 5], [25, 17]]) {
     const review = await quoteFastPayTransfer(args);
     assert.equal(review.quorum, quorum);
     assert.equal(review.inputs, inputs);
+    installStorage();
     await assert.rejects(executeFastPayTransfer({ ...args, maxFeeAtoms: 1 }), /fee increased/);
     assert.equal(requests, 0);
     // A session that ends while the fee is re-read: the quote forgives the failed read, signing must not follow.
     let ended = false;
+    installStorage();
     await assert.rejects(executeFastPayTransfer({
       ...args,
       call: async (method, params) => {
@@ -229,9 +233,11 @@ for (const [size, quorum] of [[6, 5], [7, 5], [25, 17]]) {
       assertCurrent: () => { if (ended) throw new Error('L1 account session changed or locked'); },
     }), /session changed or locked/);
     assert.equal(requests, 0);
+    installStorage();
     await assert.rejects(executeFastPayTransfer(args), err => err instanceof FastPayQuorumError && err.quorum === quorum);
     assert.equal(applies, 0);
     available++;
+    installStorage();
     const result = await executeFastPayTransfer({ ...args, maxFeeAtoms: review.minimum_fee });
     assert.equal(String(result.feeAtoms), review.minimum_fee);
     assert.equal(result.votes.length, quorum);
@@ -244,6 +250,7 @@ for (const [size, quorum] of [[6, 5], [7, 5], [25, 17]]) {
           owner_signature_hex: 'ab'.repeat(48_000),
         }),
       };
+      installStorage();
       await assert.rejects(executeFastPayTransfer({ ...args, wasm: oversizedSigner }), /signed fee budget/);
       assert.equal(applies, 1, 'never submit a certificate above the signed budget');
     }
@@ -272,8 +279,10 @@ test('25-validator merge and unwrap meter 64 inputs and 17 votes even without a 
       return { ok: true, result: { applied: true } };
     },
   };
+  installStorage();
   const merge = await executeFastPayMerge(args);
   assert.equal(merge.mergedAtoms + merge.feeAtoms, 6_400_000n);
+  installStorage();
   const unwrap = await executeUnwrapFromFastPay({ ...args, toAddress: alice.address, amountAtoms: 6_350_000n });
   assert.equal(unwrap.amountAtoms + unwrap.changeAtoms + unwrap.feeAtoms, 6_400_000n);
 });
@@ -831,7 +840,7 @@ test('17/25 unwrap signs only the order and transports the full certificate', as
 const CHAIN_HEIGHT = 2238;
 const VALIDITY_BLOCKS = 10;
 const RECOVERY_BLOCKS = 10;
-const TOO_EARLY = 'FastPay v3 transfer admission failed: NotYetValid';
+const tooEarly = operation => `FastPay v3 ${operation} admission failed: NotYetValid`;
 
 // Six validators, five votes needed. `refusal(validatorId, attempt)` returns a refusal text or nothing for a vote.
 function makeChain({ committeeFrom = 1524, activation = 1524, keyFrom = 1600, refusal = () => null } = {}) {
@@ -864,16 +873,17 @@ function makeChain({ committeeFrom = 1524, activation = 1524, keyFrom = 1600, re
     return { ok: true, result: { applied: true } };
   };
   chain.args = {
-    call: chain.call, address: alice.address, keyEpoch: 2, wasm: wasmModule,
+    call: chain.call, storage: memoryStorage(), address: alice.address, keyEpoch: 2, wasm: wasmModule,
     ownerPublicKeyHex: alice.everyday_public_key_hex, everydayBackup: alice.everyday_backup_json,
     recipientPubkeyHex: bob.everyday_public_key_hex, toAddress: alice.address, amountAtoms: 1_000_000n,
     ownedObjects: [makeOwnedObject('chain-a', 3_000_000n), makeOwnedObject('chain-b', 2_000_000n)],
   };
   chain.orders = () => [...new Set(chain.signed.map(row => row.orderJson))];
+  chain.asked = id => chain.signed.filter(row => row.validatorId === id).length;
   return chain;
 }
 
-const skipWaits = t => t.mock.method(globalThis, 'setTimeout', wake => setImmediate(wake));
+const skipWaits = t => t.mock.method(globalThis, 'setTimeout', (wake, _ms, ...args) => setImmediate(wake, ...args));
 
 for (const [name, execute] of [
   ['transfer', executeFastPayTransfer], ['merge', executeFastPayMerge], ['unwrap', executeUnwrapFromFastPay],
@@ -896,24 +906,33 @@ for (const [name, execute] of [
   });
 }
 
-test('only a validator that answers too early is asked again, with the same signed bytes', async t => {
-  skipWaits(t);
-  const behind = new Set(['validator-1', 'validator-4']);
-  const chain = makeChain({ refusal: (id, attempt) => (behind.has(id) && attempt < 3 ? TOO_EARLY : null) });
-  const result = await executeFastPayTransfer(chain.args);
-  assert.equal(result.votes.length, 5);
-  assert.equal(chain.orders().length, 1);
-  for (const id of ['validator-0', 'validator-2', 'validator-3', 'validator-5']) {
-    assert.equal(chain.signed.filter(row => row.validatorId === id).length, 1);
-  }
-});
+for (const [name, execute, operation] of [['transfer', executeFastPayTransfer, 'transfer'], ['unwrap', executeUnwrapFromFastPay, 'unwrap']]) {
+  test(`a ${name} that some validators find too early is asked for again with the same signed bytes`, async t => {
+    skipWaits(t);
+    const behind = new Set(['validator-1', 'validator-4']);
+    const chain = makeChain({ refusal: (id, attempt) => (behind.has(id) && attempt < 3 ? tooEarly(operation) : null) });
+    const result = await execute(chain.args);
+    assert.equal(result.votes.length, 5);
+    assert.equal(chain.orders().length, 1);
+    assert.equal(chain.asked('validator-1'), 3);
+  });
+}
 
 test('too early answers are asked again a limited number of times, other refusals never', async t => {
   skipWaits(t);
-  for (const [message, asked] of [[TOO_EARLY, 1 + FASTPAY_TOO_EARLY_RESENDS], ['FastPay v3 transfer admission failed: Expired', 1]]) {
-    const chain = makeChain({ refusal: () => message });
-    await assert.rejects(executeFastPayTransfer(chain.args), new RegExp(message));
-    assert.equal(Math.max(...makeCommittee(6).validators.map(v => chain.signed.filter(row => row.validatorId === v.validator_id).length)), asked);
+  for (const [message, rounds] of [[tooEarly('transfer'), 4], ['FastPay v3 transfer admission failed: Expired', 1]]) {
+    const chain = makeChain({ refusal: id => (id === 'validator-0' ? null : message) });
+    await assert.rejects(executeFastPayTransfer(chain.args), FastPayQuorumError);
+    assert.equal(chain.asked('validator-1'), rounds, message);
+    assert.equal(chain.orders().length, 1);
     assert.equal(chain.applied.length, 0);
   }
+});
+
+test('a payment that every validator finds too early is not kept, so its coins stay free', async t => {
+  skipWaits(t);
+  const chain = makeChain({ refusal: () => tooEarly('transfer') });
+  await assert.rejects(executeFastPayTransfer(chain.args), /NotYetValid.+Nothing was sent/);
+  assert.equal(chain.asked('validator-1'), 1);
+  assert.equal(savedOrders(alice.everyday_public_key_hex, chain.args.storage).length, 0);
 });
